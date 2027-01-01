@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import version
 import json
 import logging
@@ -227,16 +228,22 @@ class Telemetry:
                     raise SystemExit(0)
 
             def handler(signum: int, frame: Any) -> None:
-                try:
-                    loop = asyncio.get_running_loop()
-                except RuntimeError:
-                    dispatch(signum, frame)
-                else:
-                    # A signal can interrupt executor.submit() while it holds
-                    # the non-reentrant shutdown lock. Emit only after the
-                    # interrupted loop callback has returned and the loop
-                    # can process its ready callbacks again.
-                    loop.call_soon_threadsafe(dispatch, signum, frame)
+                # A nested submission can deadlock if the signal interrupts
+                # ThreadPoolExecutor.submit() while its shutdown lock is held.
+                # Defer only in that case: an unrelated blocking async step
+                # cannot be relied on to yield before a shutdown deadline.
+                submit_code = getattr(ThreadPoolExecutor.submit, "__code__", None)
+                interrupted = frame
+                while interrupted is not None and submit_code is not None:
+                    if interrupted.f_code is submit_code:
+                        try:
+                            loop = asyncio.get_running_loop()
+                        except RuntimeError:
+                            break
+                        loop.call_soon_threadsafe(dispatch, signum, frame)
+                        return
+                    interrupted = interrupted.f_back
+                dispatch(signum, frame)
 
             signal.signal(sig, handler)
         except ValueError as e:
